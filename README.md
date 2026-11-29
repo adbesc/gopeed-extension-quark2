@@ -1,18 +1,20 @@
-# Gopeed 夸克网盘下载扩展
+# Gopeed 夸克网盘下载扩展（Gopeed 2.0 适配版）
 
-Gopeed 扩展，用于解析夸克网盘分享链接并下载文件。
+Gopeed 扩展，用于解析夸克网盘分享链接并下载文件。本版面向 **Gopeed 2.0**（v2.0.0 扩展运行时），
+与 1.0.4 的差异见 [MIGRATION.md](./MIGRATION.md)。
 
 ## 项目结构
 
 ```
 gopeed-extension-quark/
-├── index.js          # 源码
-├── dist/
-│   └── index.js      # 打包后的文件
-├── package.json      # 依赖配置
-├── webpack.config.js # 打包配置
-├── manifest.json     # 扩展配置
-└── README.md         # 说明文档
+├── src/index.js        # 源码
+├── dist/index.js       # 打包产物（扩展 entry）
+├── manifest.json       # 扩展配置
+├── package.json        # 构建依赖
+├── webpack.config.js   # 打包配置
+├── icon.png
+├── README.md
+└── MIGRATION.md        # 2.0 适配说明（改了哪些 API、为什么）
 ```
 
 ## 打包
@@ -22,108 +24,78 @@ npm install
 npm run build
 ```
 
+运行期不依赖任何第三方库：HTTP 走 Gopeed 2.0 引擎内置的 `fetch`。构建只需要 webpack + babel。
+
 ## 安装
 
-### 方法 1: 通过 Gopeed 扩展商店安装
+### 方法 1：扩展商店
 
-1. 打开 Gopeed
-2. 进入「扩展」页面
-3. 搜索「夸克网盘」或输入仓库地址
-4. 点击安装
+Gopeed →「扩展」页 → 搜索「夸克网盘」或粘贴仓库地址。
 
-### 方法 2: 本地安装
+### 方法 2：本地安装
 
-1. 下载本扩展的所有文件到一个文件夹
-2. 打开 Gopeed
-3. 进入「扩展」页面
-4. 点击「安装本地扩展」(连点下载图标5次)
-5. 选择包含 `manifest.json` 的文件夹
+1. 下载本扩展的全部文件到一个文件夹（`manifest.json` 与 `dist/` 同级）。
+2. Gopeed →「扩展」页 →「安装本地扩展」（连点下载图标 5 次）。
+3. 选择包含 `manifest.json` 的文件夹。
+
+> 2.0 的本地安装走 `InstallExtensionByFolder`：非 dev 模式会把目录复制到
+> `<storage>/extensions/<identity>/`，dev 模式直接引用原路径。
+
+### 方法 3：命令行验证（开发用）
+
+Gopeed 2.0 源码自带 `cmd/extmock`，可以不开界面直接跑扩展：
+
+```bash
+go build -o extmock ./cmd/extmock
+./extmock resolve ./extension-dir https://pan.quark.cn/s/xxxxxxxx -setting cookie=xxx
+./extmock download ./extension-dir https://pan.quark.cn/s/xxxxxxxx ./out -setting cookie=xxx
+```
 
 ## 配置
 
 ### 夸克 Cookie
 
-1. 使用浏览器访问 [https://pan.quark.cn/](https://pan.quark.cn/)
-2. 登录你的夸克账号
-3. 按 `F12` 打开开发者工具
-4. 切换到 `Network` 标签页
-5. 找到 list 请求，复制 `Request Headers` 中的 `Cookie` 值
-6. 在 Gopeed 扩展设置中粘贴
+1. 浏览器访问 https://pan.quark.cn/ 并登录。
+2. F12 → Network → 找 `list` 请求 → 复制 Request Headers 里的 `Cookie` 整行。
+3. 粘贴到扩展设置的「夸克 Cookie」。
 
-## 支持的链接格式
+### 其他设置
 
-- 标准分享链接: `https://pan.quark.cn/s/xxxxxxxxx`
-- 带密码的分享: `https://pan.quark.cn/s/xxxxxxxxx?pwd=1234`
-- 带目录的分享: `https://pan.quark.cn/s/xxxxxxxxx#/list/share/folderid`
+| 设置 | 默认 | 说明 |
+| --- | --- | --- |
+| 解析完毕后释放网盘空间 | 开启 | 取到直链后删除转存文件，配合「边存边删」处理超大分享 |
+| 最大解析文件数量 | 500 | 0 表示不限制 |
 
-## 功能特性
+## 支持的链接
 
-### 事件处理
+- `https://pan.quark.cn/s/xxxxxxxxx`
+- `https://pan.quark.cn/s/xxxxxxxxx?pwd=1234`
+- `https://pan.quark.cn/s/xxxxxxxxx#/list/share/folderid`（2.0 下用 `rawUrl` 读取，目录片段不再丢失）
 
-- **onResolve**: 解析链接，获取文件列表和下载直链
-- **onStart**: 下载开始时检查链接是否过期，自动刷新（此方法来自 [foxxorcat@gopeed-extention-quarkuc](https://github.com/foxxorcat/gopeed-extention/tree/main/gopeed-extention-quarkuc)）
+## 功能
 
-### __puus 自动刷新
-
-夸克网盘会定期刷新 `__puus` cookie 值。本扩展使用 superagent 库，每次请求后自动检查响应头中的 `set-cookie`，如果包含 `__puus` 则自动更新。这可以避免长时间使用时 Cookie 失效的问题。
-
-### 分页解析
-
-自动分页获取文件列表，支持超大文件夹（超过 1000 个文件）。
-
-### 智能分块转存
-
-根据网盘可用空间，自动将文件分批转存，支持"边存边删"模式。
-
-## 致谢
-
-- [foxxorcat](https://github.com/foxxorcat) - onStart 链接刷新机制、__puus 刷新机制
-- 小米 MiMo - AI 代码助手
+- **onResolve**：解析分享 → 分页递归扫描 → 按可用空间切批转存 → 取直链 → 写入 `ctx.res`。
+- **onStart**：下载开始前检查直链是否过期，过期则用 `task.meta.req.setUrl()` 换成新直链，并同步刷新 Cookie 头。
+- **`__puus` 自动续期**：每次请求后读 `set-cookie`（2.0 用 `headers.getSetCookie()`），命中 `__puus` 就写回扩展存储。
+- **智能分块**：按网盘可用空间分批，支持「边存边删」，跳过单个超大文件。
 
 ## 常见问题
 
-### 1. 提示「未配置 Cookie」
+1. **提示「未配置 Cookie」**：设置里没填，或填的是空串。
+2. **提示「Cookie 已失效」**：重新登录后复制新的 Cookie。
+3. **提示「触发 23018 限制」**：夸克风控，已用 PC 端 UA 规避，仍触发需换时间再试。
+4. **下载慢**：取决于账号类型与夸克限速，建议连接数 256。
+5. **`onStart` 不生效**：2.0 不再自动注入扩展身份标签，本版由解析结果自己打
+   `gopeed-extension-quark` 标签并在 manifest 里匹配，不要删掉这块。
 
-请确保已在扩展设置中正确配置夸克 Cookie。
+## 致谢
 
-### 2. 提示「Cookie 已失效」
-
-Cookie 已过期，需要重新登录夸克网盘并获取新的 Cookie。
-
-### 3. 提示「触发 23018 限制」
-
-夸克对大文件下载的限制。本扩展已使用 PC 端的 User-Agent 绕过此限制。
-
-### 4. 下载速度慢
-
-下载速度取决于：
-- 你的夸克账号类型（普通/会员）
-- 你的网络状况
-- 夸克服务器的限速策略
-
-建议下载连接数设置为 `256`。
-
-### 5. 提取失败 / "转存任务未生成有效直链"
-
-**可能原因**：
-- 分享链接已失效或被取消
-- 分享文件夹空间不足（单个文件或总大小超过当前可用空间）
-- Cookie 不完整（缺少某些域名或未重新复制）
-- API 调用临时失败（重试通常有效）
-
-**解决方法**：
-1. 在浏览器中直接打开链接，确认是否能正常查看文件列表和下载。
-2. 重新复制一个**最新**的 Cookie（浏览器无痕模式 F12 → Network → list 请求头）。
-3. 确保分享链接格式正确（无多余字符）。
-4. 如果空间不足，扩展会自动跳过超大文件；如果无法解决，可降低 `最大解析文件数量` 设置。
-
----
-
-**项目已更新**：代码已优化，版本升级到 **1.0.5**，推送已准备好。
+- [foxxorcat](https://github.com/foxxorcat) — onStart 链接刷新与 `__puus` 刷新机制
+- 原扩展作者 muyan556
 
 ## 免责声明
 
-本扩展仅供学习交流使用，项目中所涉及的接口均来自夸克官方。需要使用自己的夸克网盘账号才能获取下载链接。代码全部开源，请勿用于商业用途。
+本扩展仅供学习交流，接口均来自夸克官方，需要自己的网盘账号。代码开源，请勿商用。
 
 ## 开源协议
 

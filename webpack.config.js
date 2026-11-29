@@ -1,12 +1,14 @@
 const path = require('path');
-const GopeedPolyfillWebpackPlugin = require('gopeed-polyfill-webpack-plugin');
 
+// Gopeed 2.0 的 goja 引擎已内置 fetch/URL/TextEncoder 等 API 与 polyfill，
+// 因此不再需要 gopeed-polyfill-webpack-plugin 与 core-js 注入。
 module.exports = {
   entry: './src/index.js',
   output: {
     filename: 'index.js',
     path: path.resolve(__dirname, 'dist'),
   },
+  target: 'web',
   module: {
     rules: [
       {
@@ -17,9 +19,9 @@ module.exports = {
           options: {
             presets: [
               ['@babel/preset-env', {
-                targets: { browsers: ['last 2 versions', 'not dead'] },
-                useBuiltIns: 'usage',
-                corejs: 3
+                targets: { esmodules: true },
+                modules: false,
+                useBuiltIns: false
               }]
             ]
           }
@@ -27,6 +29,5 @@ module.exports = {
       }
     ]
   },
-  plugins: [new GopeedPolyfillWebpackPlugin()],
   resolve: { extensions: ['.js'] }
 };
