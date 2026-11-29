@@ -18,21 +18,21 @@ const DRIVE_BASE_URL = "https://drive-pc.quark.cn";
 const MAX_RETRY = 3;
 const RETRY_DELAY = 1500;
 const PAGE_SIZE = 100;
-// 打在文件请求上的标签，供 manifest 的 onStart 规则匹配（2.0 不再自动注入身份标签）
-const MATCH_LABEL = "gopeed-extension-quark";
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const isThenable = (v) => !!v && typeof v.then === 'function';
+const errMsg = (e) => (e && e.message) || String(e);
 
 // ─── 2.0 兼容层 ────────────────────────────────────────────────
 
-// 2.0 的 gopeed.storage 目前是同步 Go 方法，这里同时兼容未来返回 Promise 的形态
+// 2.0 的 storage 是同步 Go 方法；包装顺带兼容返回 Promise 的形态
 async function storageGet(key) {
-    const value = gopeed.storage.get(key);
-    return (value && typeof value.then === 'function') ? await value : value;
+    const v = gopeed.storage.get(key);
+    return isThenable(v) ? await v : v;
 }
 
 async function storageSet(key, value) {
-    const ret = gopeed.storage.set(key, value);
-    if (ret && typeof ret.then === 'function') await ret;
+    const v = gopeed.storage.set(key, value);
+    if (isThenable(v)) await v;
 }
 
 function settingsValue(name) {
@@ -94,9 +94,7 @@ function parseShareUrl(url) {
 
 async function getCookie() {
     const stored = await storageGet('quark_cookie');
-    if (stored) return stored;
-    const fromSettings = (settingsValue('cookie') || '').toString().trim();
-    return fromSettings;
+    return stored || (settingsValue('cookie') || '').toString().trim();
 }
 
 async function updateCookie(newCookie) {
@@ -142,7 +140,7 @@ async function requestApi(url, method, data = {}, retryCount = 0) {
         }
         return result;
     } catch (error) {
-        const message = (error && error.message) || String(error);
+        const message = errMsg(error);
         if (message.indexOf('Cookie 已失效') >= 0) throw error;
         if (retryCount < MAX_RETRY) {
             await sleep(RETRY_DELAY);
@@ -197,8 +195,7 @@ async function apiGetDetail(pwdId, stoken, pdirFid = '', page = 1) {
     if (res.code !== 0) throw new Error('获取文件列表失败: ' + res.message);
     return {
         list: (res.data && res.data.list) || [],
-        _count: (res.metadata && res.metadata._count) || 0,
-        _total: (res.metadata && res.metadata._total) || 0
+        _count: (res.metadata && res.metadata._count) || 0
     };
 }
 
@@ -519,7 +516,7 @@ gopeed.events.onResolve(async (ctx) => {
         };
 
     } catch (error) {
-        const message = (error && error.message) || String(error);
+        const message = errMsg(error);
         gopeed.logger.error('致命错误: ' + message);
         throw new MessageError(message);
     }
@@ -547,8 +544,9 @@ gopeed.events.onStart(async (ctx) => {
             gopeed.logger.debug('下载链接已过期，正在获取新链接...');
             const result = await apiGetDownloadLink([labels.fid]);
             if (result && result[0] && result[0].download_url) {
-                // 2.0：改写任务请求必须走 ExtensionTaskRequest 的方法
-                await setTaskUrl(req, result[0].download_url);
+                // 2.0：改写任务请求走 ExtensionTaskRequest.setUrl（保留 1.x 形态兜底）
+                if (typeof req.setUrl === 'function') await req.setUrl(result[0].download_url);
+                else req.url = result[0].download_url;
                 const freshCookie = await getCookie();
                 if (freshCookie && typeof req.putHeader === 'function') {
                     await req.putHeader('Cookie', freshCookie);
@@ -561,18 +559,9 @@ gopeed.events.onStart(async (ctx) => {
             gopeed.logger.debug('下载链接仍然有效');
         }
     } catch (error) {
-        gopeed.logger.error('下载链接刷新失败: ' + ((error && error.message) || error));
+        gopeed.logger.error('下载链接刷新失败: ' + errMsg(error));
     }
 });
-
-async function setTaskUrl(req, url) {
-    if (typeof req.setUrl === 'function') {
-        await req.setUrl(url);
-        return;
-    }
-    // 1.x 形态的兜底（2.0 上不会走到）
-    req.url = url;
-}
 
 async function checkLinkExpire(url) {
     try {
@@ -588,7 +577,7 @@ async function checkLinkExpire(url) {
             return status < 200 || status >= 400;
         }
     } catch (error) {
-        gopeed.logger.warn('检查链接有效期时发生错误: ' + ((error && error.message) || error));
+        gopeed.logger.warn('检查链接有效期时发生错误: ' + errMsg(error));
     }
     return true;
 }
