@@ -42,6 +42,38 @@ function settingsValue(name) {
     return settings[name];
 }
 
+// 目录扫描并发：默认 3，硬上限 6（再高容易触发风控）
+function scanConcurrency() {
+    const n = parseInt(settingsValue('scan_concurrency'));
+    if (!n || n < 1) return 1;
+    return Math.min(n, 6);
+}
+
+// 有界并发 map，结果保持输入顺序
+async function mapLimit(items, limit, fn) {
+    const results = new Array(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+        while (true) {
+            const i = cursor++;
+            if (i >= items.length) return;
+            results[i] = await fn(items[i], i);
+        }
+    });
+    await Promise.all(workers);
+    return results;
+}
+
+// 取直链里的 Expires（秒），用于本地判断过期
+function linkExpiry(url) {
+    try {
+        const v = parseInt(new URL(url).searchParams.get('Expires'));
+        return isNaN(v) ? 0 : v;
+    } catch (e) {
+        return 0;
+    }
+}
+
 // 读取响应中的 set-cookie：2.0 的 fetch 提供 getSetCookie()，回退到 get('set-cookie')
 function readSetCookies(response) {
     try {
@@ -94,19 +126,30 @@ function parseShareUrl(url) {
 
 // ─── Cookie 管理 ───────────────────────────────────────────────
 
+// 一次事件生命周期内缓存，避免每次请求都反序列化整个扩展存储
+let cookieCache = null;
+
 async function getCookie() {
+    if (cookieCache !== null) return cookieCache;
     const stored = await storageGet('quark_cookie');
-    return stored || (settingsValue('cookie') || '').toString().trim();
+    cookieCache = stored || (settingsValue('cookie') || '').toString().trim();
+    return cookieCache;
 }
 
 async function updateCookie(newCookie) {
+    cookieCache = newCookie;
     await storageSet('quark_cookie', newCookie);
     gopeed.logger.debug('Cookie 已更新');
 }
 
 // ─── 网络请求（Gopeed 2.0 内置 fetch）────────────────────────────
 
-async function requestApi(url, method, data = {}, retryCount = 0) {
+// opts.label 用于错误定位；opts.allowRetry=false 表示该请求不幂等，禁止传输层自动重试
+async function requestApi(url, method, data = {}, opts = {}) {
+    const label = opts.label || 'api';
+    const allowRetry = opts.allowRetry !== false;
+    const attempt = opts.attempt || 0;
+
     const cookie = await getCookie();
     if (!cookie) throw new Error('未配置 Cookie，请在扩展设置中填入');
 
@@ -144,11 +187,11 @@ async function requestApi(url, method, data = {}, retryCount = 0) {
     } catch (error) {
         const message = errMsg(error);
         if (message.indexOf('Cookie 已失效') >= 0) throw error;
-        if (retryCount < MAX_RETRY) {
+        if (allowRetry && attempt < MAX_RETRY) {
             await sleep(RETRY_DELAY);
-            return requestApi(url, method, data, retryCount + 1);
+            return requestApi(url, method, data, Object.assign({}, opts, { attempt: attempt + 1 }));
         }
-        throw new Error('网络请求失败: ' + message);
+        throw new Error(label + ' 请求失败: ' + message + (allowRetry ? '' : '（该请求不自动重试）'));
     }
 }
 
@@ -180,7 +223,7 @@ async function updatePuusFromSetCookies(setCookies) {
 
 async function apiGetToken(pwdId, passcode) {
     const url = API_BASE_URL + '/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc&__dt=' + Date.now();
-    const res = await requestApi(url, 'POST', { pwd_id: pwdId, passcode: passcode || '' });
+    const res = await requestApi(url, 'POST', { pwd_id: pwdId, passcode: passcode || '' }, { label: 'token' });
     if (res.code !== 0) {
         if (res.code === 31001) throw new Error('此分享需要提取码，请在链接末尾加上 ?pwd=密码');
         if (res.code === 31002) throw new Error('分享链接已失效或被取消');
@@ -193,7 +236,7 @@ async function apiGetDetail(pwdId, stoken, pdirFid = '', page = 1) {
     const url = API_BASE_URL + '/1/clouddrive/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id=' + pwdId +
         '&stoken=' + encodeURIComponent(stoken) + '&pdir_fid=' + pdirFid + '&_page=' + page +
         '&_size=' + PAGE_SIZE + '&_sort=file_type:asc,updated_at:desc&__dt=' + Date.now();
-    const res = await requestApi(url, 'GET');
+    const res = await requestApi(url, 'GET', {}, { label: 'detail' });
     if (res.code !== 0) throw new Error('获取文件列表失败: ' + res.message);
     return {
         list: (res.data && res.data.list) || [],
@@ -240,10 +283,18 @@ async function apiGetAllDetail(pwdId, stoken, pdirFid = '') {
 
 async function apiSaveFile(pwdId, stoken, fidList, fidTokenList) {
     const url = DRIVE_BASE_URL + '/1/clouddrive/share/sharepage/save?pr=ucpro&fr=pc';
-    const res = await requestApi(url, 'POST', {
-        fid_list: fidList, fid_token_list: fidTokenList,
-        to_pdir_fid: "0", pwd_id: pwdId, stoken, pdir_fid: "0", scene: "link"
-    });
+    // 转存不幂等：传输层不重试；网络层失败连服务端是否已执行都不确定，标成 ambiguous
+    let res;
+    try {
+        res = await requestApi(url, 'POST', {
+            fid_list: fidList, fid_token_list: fidTokenList,
+            to_pdir_fid: "0", pwd_id: pwdId, stoken, pdir_fid: "0", scene: "link"
+        }, { label: 'save', allowRetry: false });
+    } catch (e) {
+        e.saveAmbiguous = true;
+        throw e;
+    }
+    // 服务端明确拒绝（code !== 0）说明没执行，可安全重试
     if (res.code !== 0) throw new Error('转存失败 (代码:' + res.code + '): ' + res.message);
 
     const syncFids = res.data && res.data.task_resp && res.data.task_resp.data &&
@@ -255,19 +306,23 @@ async function apiSaveFile(pwdId, stoken, fidList, fidTokenList) {
 }
 
 async function apiPollTask(taskId, fileCount = 1) {
-    const maxPollTimes = Math.min(300, 30 + fileCount);
+    // 按时间而不是次数设上限；间隔从 1s 退避到 5s，大文件转存不会过早超时
+    const budgetMs = Math.min(600000, 60000 + fileCount * 1000);
+    const startedAt = Date.now();
+    let delay = 1000;
     let pollCount = 0;
     gopeed.logger.info('[任务 ' + taskId + '] 云端转存排队中...');
 
-    while (pollCount < maxPollTimes) {
-        await sleep(1000);
+    while (Date.now() - startedAt < budgetMs) {
+        await sleep(delay);
+        delay = Math.min(Math.round(delay * 1.5), 5000);
         pollCount++;
-        if (pollCount % 10 === 0) {
-            gopeed.logger.info('[任务 ' + taskId + '] 处理中... 已等待 ' + pollCount + ' 秒');
+        if (pollCount % 5 === 0) {
+            gopeed.logger.info('[任务 ' + taskId + '] 处理中... 已等待 ' + Math.round((Date.now() - startedAt) / 1000) + ' 秒');
         }
 
         const url = DRIVE_BASE_URL + '/1/clouddrive/task?pr=ucpro&fr=pc&task_id=' + taskId + '&__dt=' + Date.now();
-        const res = await requestApi(url, 'GET');
+        const res = await requestApi(url, 'GET', {}, { label: 'task' });
         const data = res.data || {};
 
         if (data.status === 2 || data.status === 1) {
@@ -278,7 +333,7 @@ async function apiPollTask(taskId, fileCount = 1) {
         }
         if (data.status === 3) throw new Error('转存失败，云端空间满或风控触发');
     }
-    throw new Error('转存超时');
+    throw new Error('转存超时（已等待 ' + Math.round((Date.now() - startedAt) / 1000) + ' 秒）');
 }
 
 async function apiGetDownloadLink(fids) {
@@ -289,7 +344,7 @@ async function apiGetDownloadLink(fids) {
     for (let i = 0; i < fids.length; i += BATCH_SIZE) {
         const chunk = fids.slice(i, i + BATCH_SIZE);
         const url = DRIVE_BASE_URL + '/1/clouddrive/file/download?pr=ucpro&fr=pc';
-        const res = await requestApi(url, 'POST', { fids: chunk });
+        const res = await requestApi(url, 'POST', { fids: chunk }, { label: 'download' });
         if (res.code === 23018) throw new Error('触发夸克限制(23018)，账号可能被风控');
         if (res.code !== 0) throw new Error('获取直链失败: ' + res.message);
         if (Array.isArray(res.data)) allLinks = allLinks.concat(res.data);
@@ -297,19 +352,22 @@ async function apiGetDownloadLink(fids) {
     return allLinks;
 }
 
+let deleteFailures = 0;
+
 async function apiDeleteFile(fids) {
     const url = DRIVE_BASE_URL + '/1/clouddrive/file/delete?pr=ucpro&fr=pc';
     try {
-        await requestApi(url, 'POST', { action_type: 2, filelist: fids, exclude_fids: [] });
+        await requestApi(url, 'POST', { action_type: 2, filelist: fids, exclude_fids: [] }, { label: 'delete' });
     } catch (e) {
-        gopeed.logger.warn('清理失败 (忽略): ' + e.message);
+        deleteFailures++;
+        gopeed.logger.warn('清理失败 (忽略): ' + errMsg(e));
     }
 }
 
 async function apiGetCapacity() {
     const url = DRIVE_BASE_URL + '/1/clouddrive/member?pr=ucpro&fr=pc&fetch_subscribe=true&fetch_identity=true';
     try {
-        const res = await requestApi(url, 'GET');
+        const res = await requestApi(url, 'GET', {}, { label: 'member' });
         const data = (res && res.data) || {};
         if (data.total_capacity !== undefined && data.use_capacity !== undefined) {
             return Math.max(0, data.total_capacity - data.use_capacity);
@@ -324,7 +382,8 @@ async function apiGetCapacity() {
 
 async function getAllFiles(pwdId, stoken, pdirFid = '', parentPath = '', maxCount = 0, currentCount = { value: 0 }) {
     const detail = await apiGetAllDetail(pwdId, stoken, pdirFid);
-    let allFiles = [];
+    const allFiles = [];
+    const dirs = [];
 
     for (const item of (detail.list || [])) {
         if (maxCount > 0 && currentCount.value >= maxCount) {
@@ -335,14 +394,22 @@ async function getAllFiles(pwdId, stoken, pdirFid = '', parentPath = '', maxCoun
         const currentPath = parentPath ? (parentPath + '/' + item.file_name) : item.file_name;
 
         if (item.dir) {
-            gopeed.logger.debug('扫描文件夹: ' + currentPath);
-            const subFiles = await getAllFiles(pwdId, stoken, item.fid, currentPath, maxCount, currentCount);
-            allFiles = allFiles.concat(subFiles);
+            dirs.push({ fid: item.fid, path: currentPath });
         } else {
             allFiles.push(Object.assign({}, item, { path: parentPath }));
             currentCount.value++;
         }
     }
+
+    if (dirs.length === 0) return allFiles;
+
+    const subLists = await mapLimit(dirs, scanConcurrency(), async (d) => {
+        if (maxCount > 0 && currentCount.value >= maxCount) return [];
+        gopeed.logger.debug('扫描文件夹: ' + d.path);
+        return getAllFiles(pwdId, stoken, d.fid, d.path, maxCount, currentCount);
+    });
+
+    for (const sub of subLists) allFiles.push(...sub);
     return allFiles;
 }
 
@@ -388,6 +455,7 @@ async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shoul
     }
     if (currentChunk.length > 0) chunks.push(currentChunk);
 
+    deleteFailures = 0;
     gopeed.logger.info('[策略] 共提交 ' + (allFiles.length - skippedCount) + ' 个文件，切割为 ' + chunks.length +
         ' 批次轮转。边存边删模式: ' + (shouldDelete ? '已开启' : '未开启'));
 
@@ -416,6 +484,10 @@ async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shoul
                 lastErr = e;
                 result = null;
                 gopeed.logger.warn('[警告] 第 ' + (i + 1) + ' 批第 ' + (attempt + 1) + ' 次失败: ' + errMsg(e));
+                if (e && e.saveAmbiguous) {
+                    gopeed.logger.warn('[安全] 第 ' + (i + 1) + ' 批转存结果未知，停止重试以免云端留下重复副本');
+                    break;
+                }
             }
         }
 
@@ -431,6 +503,10 @@ async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shoul
             gopeed.logger.error('[失败] 第 ' + (i + 1) + ' 批 ' + chunk.length + ' 个文件全部未取到直链: ' +
                 (lastErr ? errMsg(lastErr) : '无直链'));
         }
+    }
+
+    if (deleteFailures > 0) {
+        gopeed.logger.warn('有 ' + deleteFailures + ' 次云端清理失败，网盘里可能残留转存副本，可手动删除');
     }
 
     return { finalParsedFiles, skippedCount, failedFiles };
@@ -494,6 +570,7 @@ gopeed.events.onResolve(async (ctx) => {
         const lastSettingsCookie = await storageGet('last_settings_cookie');
         const storedCookie = await storageGet('quark_cookie');
         if (!storedCookie || settingsCookie !== lastSettingsCookie) {
+            cookieCache = settingsCookie;
             await storageSet('quark_cookie', settingsCookie);
             await storageSet('last_settings_cookie', settingsCookie);
             gopeed.logger.debug("已同步最新 Cookie 到扩展存储");
@@ -564,6 +641,8 @@ gopeed.events.onResolve(async (ctx) => {
             files: finalParsedFiles.map(item => {
                 const fileLabels = Object.assign({}, labels);
                 if (item.fid) fileLabels.fid = item.fid;
+                const exp = linkExpiry(item.url);
+                if (exp) fileLabels.exp = String(exp);
                 return {
                     name: item.name,
                     size: item.size,
@@ -602,30 +681,42 @@ gopeed.events.onStart(async (ctx) => {
 
     const labels = req.labels || {};
     const downloadUrl = req.url;
+    // 解析时把直链自带的 Expires 记进了标签；未过期就不必再发探测请求
+    const knownExp = parseInt(labels.exp) || 0;
+    const freshByLocal = knownExp > 0 && Date.now() / 1000 < knownExp - 60;
 
     gopeed.logger.debug('任务开始，检查下载链接是否过期...');
 
     try {
-        const isExpired = await checkLinkExpire(downloadUrl);
-
-        if (isExpired && labels.fid) {
-            gopeed.logger.debug('下载链接已过期，正在获取新链接...');
-            const result = await apiGetDownloadLink([labels.fid]);
-            if (result && result[0] && result[0].download_url) {
-                // 2.0：改写任务请求走 ExtensionTaskRequest.setUrl（保留 1.x 形态兜底）
-                if (typeof req.setUrl === 'function') await req.setUrl(result[0].download_url);
-                else req.url = result[0].download_url;
-                const freshCookie = await getCookie();
-                if (freshCookie && typeof req.putHeader === 'function') {
-                    await req.putHeader('Cookie', freshCookie);
-                }
-                gopeed.logger.debug('成功获取新的下载链接');
-            } else {
-                throw new Error('获取新链接失败');
-            }
-        } else {
-            gopeed.logger.debug('下载链接仍然有效');
+        const isExpired = freshByLocal ? false : await checkLinkExpire(downloadUrl);
+        if (freshByLocal) {
+            gopeed.logger.debug('直链未过期（本地判断 exp=' + knownExp + '），跳过探测请求');
         }
+
+        if (!isExpired) {
+            gopeed.logger.debug('下载链接仍然有效');
+            return;
+        }
+        if (!labels.fid) {
+            gopeed.logger.warn('下载链接已过期，但任务标签里没有 fid，无法刷新');
+            return;
+        }
+
+        gopeed.logger.debug('下载链接已过期，正在获取新链接...');
+        const result = await apiGetDownloadLink([labels.fid]);
+        if (!result || !result[0] || !result[0].download_url) throw new Error('获取新链接失败');
+
+        // 2.0：改写任务请求走 ExtensionTaskRequest.setUrl（保留 1.x 形态兜底）
+        if (typeof req.setUrl === 'function') await req.setUrl(result[0].download_url);
+        else req.url = result[0].download_url;
+
+        const freshCookie = await getCookie();
+        if (freshCookie && typeof req.putHeader === 'function') {
+            await req.putHeader('Cookie', freshCookie);
+        }
+        const newExp = linkExpiry(result[0].download_url);
+        if (newExp && typeof req.putLabel === 'function') await req.putLabel('exp', String(newExp));
+        gopeed.logger.debug('成功获取新的下载链接');
     } catch (error) {
         gopeed.logger.error('下载链接刷新失败: ' + errMsg(error));
     }
