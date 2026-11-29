@@ -17,6 +17,8 @@ const API_BASE_URL = "https://pan.quark.cn";
 const DRIVE_BASE_URL = "https://drive-pc.quark.cn";
 const MAX_RETRY = 3;
 const RETRY_DELAY = 1500;
+// 单个转存批次失败后的整批重试次数
+const CHUNK_RETRY = 2;
 const PAGE_SIZE = 100;
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const isThenable = (v) => !!v && typeof v.then === 'function';
@@ -195,25 +197,45 @@ async function apiGetDetail(pwdId, stoken, pdirFid = '', page = 1) {
     if (res.code !== 0) throw new Error('获取文件列表失败: ' + res.message);
     return {
         list: (res.data && res.data.list) || [],
-        _count: (res.metadata && res.metadata._count) || 0
+        _count: (res.metadata && res.metadata._count) || 0,
+        _total: (res.metadata && res.metadata._total) || 0
     };
 }
 
+// 扫一个目录的所有页。网络波动可能让某一页被截断或提前结束，
+// 因此拿到条目数后要和 metadata 里的总数对一下，对不上就整目录补扫一次。
 async function apiGetAllDetail(pwdId, stoken, pdirFid = '') {
-    let allFiles = [];
-    let page = 1;
+    const collect = async () => {
+        const files = [];
+        let total = 0;
+        let page = 1;
 
-    while (true) {
-        const result = await apiGetDetail(pwdId, stoken, pdirFid, page);
-        allFiles = allFiles.concat(result.list);
+        while (true) {
+            const result = await apiGetDetail(pwdId, stoken, pdirFid, page);
+            files.push(...result.list);
+            if (result._total > 0) total = result._total;
 
-        if (result._count < PAGE_SIZE) break;
+            if (result.list.length === 0 || result._count < PAGE_SIZE) break;
 
-        page++;
-        gopeed.logger.debug('正在获取第 ' + page + ' 页...');
+            page++;
+            gopeed.logger.debug('正在获取第 ' + page + ' 页...');
+        }
+        return { files, total };
+    };
+
+    let { files, total } = await collect();
+    if (total > 0 && files.length < total) {
+        gopeed.logger.warn('目录 ' + (pdirFid || 'root') + ' 只取到 ' + files.length + '/' + total + ' 个条目，补扫一次');
+        const retry = await collect();
+        if (retry.files.length > files.length) {
+            gopeed.logger.info('补扫后取到 ' + retry.files.length + ' 个条目');
+            files = retry.files;
+        } else {
+            gopeed.logger.warn('补扫后仍是 ' + retry.files.length + ' 个条目，可能被服务端截断');
+        }
     }
 
-    return { list: allFiles };
+    return { list: files };
 }
 
 async function apiSaveFile(pwdId, stoken, fidList, fidTokenList) {
@@ -369,55 +391,95 @@ async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shoul
     gopeed.logger.info('[策略] 共提交 ' + (allFiles.length - skippedCount) + ' 个文件，切割为 ' + chunks.length +
         ' 批次轮转。边存边删模式: ' + (shouldDelete ? '已开启' : '未开启'));
 
+    const failedFiles = [];
+
     for (let i = 0; i < chunks.length; i++) {
         const chunk = chunks[i];
         gopeed.logger.info('[进度] 正在处理第 ' + (i + 1) + '/' + chunks.length + ' 批次 (包含 ' + chunk.length + ' 个文件)...');
 
-        const fids = chunk.map(f => f.fid);
-        const tokens = chunk.map(f => f.share_fid_token || f.fid_token);
+        let result = null;
+        let lastErr = null;
 
-        try {
-            const saveRes = await apiSaveFile(pwdId, stoken, fids, tokens);
-            const savedFids = (saveRes.savedFids && saveRes.savedFids.length > 0)
-                ? saveRes.savedFids
-                : await apiPollTask(saveRes.taskId, chunk.length);
-
-            if (savedFids.length > 0) {
-                const downloadData = await apiGetDownloadLink(savedFids);
-                const usedMap = new Set();
-
-                downloadData.forEach(dLink => {
-                    let matchIdx = chunk.findIndex((orig, idx) =>
-                        !usedMap.has(idx) && orig.size === dLink.size &&
-                        (dLink.file_name.includes(orig.file_name.replace(/\.[^/.]+$/, "")) || orig.file_name === dLink.file_name)
-                    );
-                    if (matchIdx === -1) matchIdx = chunk.findIndex((o, idx) => !usedMap.has(idx) && o.size === dLink.size);
-                    if (matchIdx === -1) matchIdx = chunk.findIndex((o, idx) => !usedMap.has(idx));
-
-                    if (matchIdx !== -1) {
-                        usedMap.add(matchIdx);
-                        const orig = chunk[matchIdx];
-                        finalParsedFiles.push({
-                            name: orig.file_name,
-                            size: dLink.size,
-                            path: orig.path || '',
-                            url: dLink.download_url,
-                            fid: savedFids[matchIdx] || orig.fid,
-                        });
-                    }
-                });
-
-                if (shouldDelete) {
-                    gopeed.logger.info('[清理] 正在释放第 ' + (i + 1) + ' 批次占据的网盘空间...');
-                    await apiDeleteFile(savedFids);
-                }
+        for (let attempt = 0; attempt <= CHUNK_RETRY; attempt++) {
+            if (attempt > 0) {
+                gopeed.logger.warn('[重试] 第 ' + (i + 1) + ' 批第 ' + attempt + ' 次重试...');
+                await sleep(RETRY_DELAY);
             }
-        } catch (e) {
-            gopeed.logger.error('[警告] 第 ' + (i + 1) + ' 批转存失败跳过: ' + e.message);
+            try {
+                result = await transferChunk(pwdId, stoken, chunk, shouldDelete);
+                lastErr = null;
+                // 部分文件没拿到直链时，只有"边存边删"模式才整批重试，避免在网盘里留下重复副本
+                const retryPartial = result.unmatched.length > 0 && shouldDelete && attempt < CHUNK_RETRY;
+                if (!retryPartial) break;
+                gopeed.logger.warn('[重试] 第 ' + (i + 1) + ' 批有 ' + result.unmatched.length + ' 个文件未取到直链，整批重试');
+            } catch (e) {
+                lastErr = e;
+                result = null;
+                gopeed.logger.warn('[警告] 第 ' + (i + 1) + ' 批第 ' + (attempt + 1) + ' 次失败: ' + errMsg(e));
+            }
+        }
+
+        if (result && result.files.length > 0) {
+            finalParsedFiles.push(...result.files);
+            if (result.unmatched.length > 0) {
+                failedFiles.push(...result.unmatched);
+                gopeed.logger.error('[未完成] 第 ' + (i + 1) + ' 批有 ' + result.unmatched.length + ' 个文件未取到直链: ' +
+                    result.unmatched.slice(0, 5).join(', ') + (result.unmatched.length > 5 ? ' ...' : ''));
+            }
+        } else {
+            failedFiles.push(...chunk.map(f => f.file_name));
+            gopeed.logger.error('[失败] 第 ' + (i + 1) + ' 批 ' + chunk.length + ' 个文件全部未取到直链: ' +
+                (lastErr ? errMsg(lastErr) : '无直链'));
         }
     }
 
-    return { finalParsedFiles, skippedCount };
+    return { finalParsedFiles, skippedCount, failedFiles };
+}
+
+// 转存一批、取直链并回填匹配结果；抛出即视为整批失败
+async function transferChunk(pwdId, stoken, chunk, shouldDelete) {
+    const fids = chunk.map(f => f.fid);
+    const tokens = chunk.map(f => f.share_fid_token || f.fid_token);
+
+    const saveRes = await apiSaveFile(pwdId, stoken, fids, tokens);
+    const savedFids = (saveRes.savedFids && saveRes.savedFids.length > 0)
+        ? saveRes.savedFids
+        : await apiPollTask(saveRes.taskId, chunk.length);
+    if (savedFids.length === 0) throw new Error('转存任务未返回 fid');
+
+    const downloadData = await apiGetDownloadLink(savedFids);
+    if (downloadData.length === 0) throw new Error('未取到任何直链');
+
+    const usedMap = new Set();
+    const files = [];
+
+    downloadData.forEach(dLink => {
+        let matchIdx = chunk.findIndex((orig, idx) =>
+            !usedMap.has(idx) && orig.size === dLink.size &&
+            (dLink.file_name.includes(orig.file_name.replace(/\.[^/.]+$/, "")) || orig.file_name === dLink.file_name)
+        );
+        if (matchIdx === -1) matchIdx = chunk.findIndex((o, idx) => !usedMap.has(idx) && o.size === dLink.size);
+        if (matchIdx === -1) matchIdx = chunk.findIndex((o, idx) => !usedMap.has(idx));
+        if (matchIdx === -1) return;
+
+        usedMap.add(matchIdx);
+        const orig = chunk[matchIdx];
+        files.push({
+            name: orig.file_name,
+            size: dLink.size,
+            path: orig.path || '',
+            url: dLink.download_url,
+            fid: savedFids[matchIdx] || orig.fid,
+        });
+    });
+
+    if (shouldDelete) {
+        gopeed.logger.info('[清理] 正在释放本批次占据的网盘空间...');
+        await apiDeleteFile(savedFids);
+    }
+
+    const unmatched = chunk.filter((_, idx) => !usedMap.has(idx)).map(f => f.file_name);
+    return { files, unmatched };
 }
 
 // ─── onResolve ─────────────────────────────────────────────────
@@ -468,13 +530,14 @@ gopeed.events.onResolve(async (ctx) => {
         const shouldDelete = (settingsValue('delete_file') + '') === "1";
 
         gopeed.logger.info("4. 开始轮转提取下载直链...");
-        const { finalParsedFiles, skippedCount } = await processSmartChunks(pwdId, tokenData.stoken, allFiles, availableSpace, shouldDelete);
+        const { finalParsedFiles, skippedCount, failedFiles } = await processSmartChunks(pwdId, tokenData.stoken, allFiles, availableSpace, shouldDelete);
 
         if (finalParsedFiles.length === 0) {
             throw new Error('提取失败，转存任务未生成有效直链。可能原因：网盘空间不足、分享链接已失效、或 API 调用失败。请检查：\n' +
                 '- 分享链接是否还能正常查看文件\n' +
                 '- Cookie 是否完整有效（建议重新在浏览器复制）\n' +
-                '- 文件大小是否超过当前网盘可用空间（扩展会自动跳过超大文件）');
+                '- 文件大小是否超过当前网盘可用空间（扩展会自动跳过超大文件）\n' +
+                '- 网络波动造成的临时失败，重新解析一次通常可恢复');
         }
         gopeed.logger.info('=== 解析成功! 本次有效获取: ' + finalParsedFiles.length + '/' + allFiles.length + ' 个文件直链 ===');
 
@@ -482,6 +545,11 @@ gopeed.events.onResolve(async (ctx) => {
         if (skippedCount > 0) {
             finalTitle += ' (因空间满已跳过' + skippedCount + '个大文件)';
             gopeed.logger.warn('存在 ' + skippedCount + ' 个文件因自身大小超过了网盘可用空间，无法处理。');
+        }
+        if (failedFiles.length > 0) {
+            finalTitle += ' (' + failedFiles.length + '个文件未取到直链，可重试)';
+            gopeed.logger.warn('有 ' + failedFiles.length + ' 个文件未能取到直链，重新解析可重试: ' +
+                failedFiles.slice(0, 8).join(', ') + (failedFiles.length > 8 ? ' ...' : ''));
         }
 
         const downloadCookie = await getCookie();
