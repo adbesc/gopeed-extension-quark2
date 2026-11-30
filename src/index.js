@@ -465,24 +465,31 @@ async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shoul
         const chunk = chunks[i];
         gopeed.logger.info('[进度] 正在处理第 ' + (i + 1) + '/' + chunks.length + ' 批次 (包含 ' + chunk.length + ' 个文件)...');
 
-        let result = null;
+        // 已拿到的直链立刻保留，只对未匹配的文件重试：
+        // 否则网络一波动就要整批重存，已成功的几十个文件会连同云盘副本一起作废
+        const collected = [];
+        let pending = chunk.slice();
         let lastErr = null;
 
-        for (let attempt = 0; attempt <= CHUNK_RETRY; attempt++) {
+        for (let attempt = 0; attempt <= CHUNK_RETRY && pending.length > 0; attempt++) {
             if (attempt > 0) {
-                gopeed.logger.warn('[重试] 第 ' + (i + 1) + ' 批第 ' + attempt + ' 次重试...');
+                gopeed.logger.warn('[重试] 第 ' + (i + 1) + ' 批剩余 ' + pending.length + ' 个文件，第 ' + attempt + ' 次重试...');
                 await sleep(RETRY_DELAY);
             }
             try {
-                result = await transferChunk(pwdId, stoken, chunk, shouldDelete);
+                const res = await transferChunk(pwdId, stoken, pending, shouldDelete);
                 lastErr = null;
-                // 部分文件没拿到直链时，只有"边存边删"模式才整批重试，避免在网盘里留下重复副本
-                const retryPartial = result.unmatched.length > 0 && shouldDelete && attempt < CHUNK_RETRY;
-                if (!retryPartial) break;
-                gopeed.logger.warn('[重试] 第 ' + (i + 1) + ' 批有 ' + result.unmatched.length + ' 个文件未取到直链，整批重试');
+                if (res.files.length > 0) collected.push(...res.files);
+                pending = res.unmatched;
+                if (pending.length > 0 && attempt < CHUNK_RETRY) {
+                    if (!shouldDelete) {
+                        // 非边存边删模式不做子集重试：重存会在网盘留下用不上的副本
+                        break;
+                    }
+                    gopeed.logger.warn('[重试] 第 ' + (i + 1) + ' 批有 ' + pending.length + ' 个文件未取到直链，只重试这一部分');
+                }
             } catch (e) {
                 lastErr = e;
-                result = null;
                 gopeed.logger.warn('[警告] 第 ' + (i + 1) + ' 批第 ' + (attempt + 1) + ' 次失败: ' + errMsg(e));
                 if (e && e.saveAmbiguous) {
                     gopeed.logger.warn('[安全] 第 ' + (i + 1) + ' 批转存结果未知，停止重试以免云端留下重复副本');
@@ -491,17 +498,15 @@ async function processSmartChunks(pwdId, stoken, allFiles, availableSpace, shoul
             }
         }
 
-        if (result && result.files.length > 0) {
-            finalParsedFiles.push(...result.files);
-            if (result.unmatched.length > 0) {
-                failedFiles.push(...result.unmatched);
-                gopeed.logger.error('[未完成] 第 ' + (i + 1) + ' 批有 ' + result.unmatched.length + ' 个文件未取到直链: ' +
-                    result.unmatched.slice(0, 5).join(', ') + (result.unmatched.length > 5 ? ' ...' : ''));
+        if (collected.length > 0) finalParsedFiles.push(...collected);
+        if (pending.length > 0) {
+            failedFiles.push(...pending.map(f => f.file_name));
+            gopeed.logger.error('[未完成] 第 ' + (i + 1) + ' 批有 ' + pending.length + ' 个文件未取到直链: ' +
+                pending.slice(0, 5).map(f => f.file_name).join(', ') + (pending.length > 5 ? ' ...' : ''));
+            if (collected.length === 0) {
+                gopeed.logger.error('[失败] 第 ' + (i + 1) + ' 批 ' + chunk.length + ' 个文件全部未取到直链' +
+                    (lastErr ? ': ' + errMsg(lastErr) : ''));
             }
-        } else {
-            failedFiles.push(...chunk.map(f => f.file_name));
-            gopeed.logger.error('[失败] 第 ' + (i + 1) + ' 批 ' + chunk.length + ' 个文件全部未取到直链: ' +
-                (lastErr ? errMsg(lastErr) : '无直链'));
         }
     }
 
@@ -517,45 +522,68 @@ async function transferChunk(pwdId, stoken, chunk, shouldDelete) {
     const fids = chunk.map(f => f.fid);
     const tokens = chunk.map(f => f.share_fid_token || f.fid_token);
 
-    const saveRes = await apiSaveFile(pwdId, stoken, fids, tokens);
-    const savedFids = (saveRes.savedFids && saveRes.savedFids.length > 0)
-        ? saveRes.savedFids
-        : await apiPollTask(saveRes.taskId, chunk.length);
-    if (savedFids.length === 0) throw new Error('转存任务未返回 fid');
+    // savedFids 一旦拿到就必须「要么用上、要么删掉」：
+    // 取链或轮询中途失败时如果直接抛出，边存边删模式下那些副本永远没人清，会慢慢占满配额
+    let savedFids = null;
+    try {
+        const saveRes = await apiSaveFile(pwdId, stoken, fids, tokens);
+        savedFids = (saveRes.savedFids && saveRes.savedFids.length > 0)
+            ? saveRes.savedFids
+            : await apiPollTask(saveRes.taskId, chunk.length);
+        if (savedFids.length === 0) throw new Error('转存任务未返回 fid');
 
-    const downloadData = await apiGetDownloadLink(savedFids);
-    if (downloadData.length === 0) throw new Error('未取到任何直链');
+        const downloadData = await apiGetDownloadLink(savedFids);
+        if (downloadData.length === 0) throw new Error('未取到任何直链');
 
-    const usedMap = new Set();
-    const files = [];
+        const usedMap = new Set();
+        const files = [];
+        // 云盘遇到重名会改名（a.mp4 → a(1).mp4），所以按「大小相同 + 名称互相包含」匹配；
+        // 配不上就记为未完成交给重试，绝不兜底硬配，否则会下到"名字对、内容错"的文件
+        const baseName = (n) => (n || '').replace(/\.[^/.]+$/, '');
+        // savedFids 与 chunk 的顺序不保证一致：长度对不上就不回填 fid，
+        // 宁可不做刷新，也不能让 onStart 拿错误的 fid 换到别的文件的链接
+        const fidAligned = savedFids.length === chunk.length;
 
-    downloadData.forEach(dLink => {
-        let matchIdx = chunk.findIndex((orig, idx) =>
-            !usedMap.has(idx) && orig.size === dLink.size &&
-            (dLink.file_name.includes(orig.file_name.replace(/\.[^/.]+$/, "")) || orig.file_name === dLink.file_name)
-        );
-        if (matchIdx === -1) matchIdx = chunk.findIndex((o, idx) => !usedMap.has(idx) && o.size === dLink.size);
-        if (matchIdx === -1) matchIdx = chunk.findIndex((o, idx) => !usedMap.has(idx));
-        if (matchIdx === -1) return;
+        downloadData.forEach(dLink => {
+            const matchIdx = chunk.findIndex((orig, idx) => {
+                if (usedMap.has(idx)) return false;
+                if (orig.size !== dLink.size) return false;
+                if (orig.file_name === dLink.file_name) return true;
+                const a = baseName(orig.file_name);
+                const b = baseName(dLink.file_name);
+                return a.length > 0 && b.length > 0 && (dLink.file_name.indexOf(a) >= 0 || orig.file_name.indexOf(b) >= 0);
+            });
+            if (matchIdx === -1) {
+                gopeed.logger.warn('[匹配] 直链 ' + dLink.file_name + ' (' + dLink.size + 'B) 找不到对应原文件，记为未完成');
+                return;
+            }
 
-        usedMap.add(matchIdx);
-        const orig = chunk[matchIdx];
-        files.push({
-            name: orig.file_name,
-            size: dLink.size,
-            path: orig.path || '',
-            url: dLink.download_url,
-            fid: savedFids[matchIdx] || orig.fid,
+            usedMap.add(matchIdx);
+            const orig = chunk[matchIdx];
+            files.push({
+                name: orig.file_name,
+                size: dLink.size,
+                path: orig.path || '',
+                url: dLink.download_url,
+                fid: fidAligned ? savedFids[matchIdx] : '',
+            });
         });
-    });
 
-    if (shouldDelete) {
-        gopeed.logger.info('[清理] 正在释放本批次占据的网盘空间...');
-        await apiDeleteFile(savedFids);
+        if (shouldDelete) {
+            gopeed.logger.info('[清理] 正在释放本批次占据的网盘空间...');
+            await apiDeleteFile(savedFids);
+        }
+
+        const unmatched = chunk.filter((_, idx) => !usedMap.has(idx));
+        return { files, unmatched };
+    } catch (e) {
+        // 半途失败：这批副本拿不到直链，留着只会占配额，边存边删模式下顺手回收
+        if (savedFids && savedFids.length > 0 && shouldDelete) {
+            gopeed.logger.warn('[清理] 本批未取到直链，回收已转存的 ' + savedFids.length + ' 个副本');
+            await apiDeleteFile(savedFids);
+        }
+        throw e;
     }
-
-    const unmatched = chunk.filter((_, idx) => !usedMap.has(idx)).map(f => f.file_name);
-    return { files, unmatched };
 }
 
 // ─── onResolve ─────────────────────────────────────────────────
