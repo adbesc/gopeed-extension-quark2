@@ -8,7 +8,7 @@
  *  - 解析结果不再自动注入扩展身份标签，onStart 的 labels 匹配由本扩展自行打标
  *  - 内置 fetch（支持自定义 Cookie 头与 response.headers.getSetCookie），移除 superagent/XHR 依赖
  *
- * @version 2.0.0
+ * @version 2.1.2
  * @author muyan556
  */
 
@@ -71,6 +71,98 @@ function linkExpiry(url) {
         return isNaN(v) ? 0 : v;
     } catch (e) {
         return 0;
+    }
+}
+
+// ─── Cookie 指纹（纯 JS SHA-256，沙箱里没有 crypto）──────────────
+
+const SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+];
+
+const rotr32 = (x, n) => ((x >>> n) | (x << (32 - n))) >>> 0;
+
+function utf8Bytes(str) {
+    const out = [];
+    for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        if (c < 0x80) {
+            out.push(c);
+        } else if (c < 0x800) {
+            out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+        } else if (c >= 0xd800 && c <= 0xdbff) {
+            const c2 = str.charCodeAt(++i);
+            const cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+            out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+        } else {
+            out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+        }
+    }
+    return out;
+}
+
+function hex32(x) {
+    let s = (x >>> 0).toString(16);
+    while (s.length < 8) s = '0' + s;
+    return s;
+}
+
+function sha256Hex(input) {
+    const bytes = utf8Bytes(input == null ? '' : String(input));
+    const bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    const hi = Math.floor(bitLen / 4294967296);
+    const lo = bitLen >>> 0;
+    bytes.push((hi >>> 24) & 255, (hi >>> 16) & 255, (hi >>> 8) & 255, hi & 255);
+    bytes.push((lo >>> 24) & 255, (lo >>> 16) & 255, (lo >>> 8) & 255, lo & 255);
+
+    const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    const w = new Array(64);
+
+    for (let off = 0; off < bytes.length; off += 64) {
+        for (let i = 0; i < 16; i++) {
+            w[i] = ((bytes[off + i * 4] << 24) | (bytes[off + i * 4 + 1] << 16) |
+                (bytes[off + i * 4 + 2] << 8) | bytes[off + i * 4 + 3]) >>> 0;
+        }
+        for (let i = 16; i < 64; i++) {
+            const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+            const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+            w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+        }
+        let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+        for (let i = 0; i < 64; i++) {
+            const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            const ch = (e & f) ^ (~e & g);
+            const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+            const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            const maj = (a & b) ^ (a & c) ^ (b & c);
+            const t2 = (S0 + maj) >>> 0;
+            h = g; g = f; f = e; e = (d + t1) >>> 0;
+            d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+        }
+        H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+        H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+    }
+    return H.map(hex32).join('');
+}
+
+// Cookie 只发往夸克自家域名，防止直链将来换域名时把会话凭证带出去；
+// 回环地址是为本地 mock/自建代理留的例外，凭证发往本机没有外泄路径
+function isQuarkHost(url) {
+    try {
+        const host = new URL(url).hostname.toLowerCase();
+        if (host === 'quark.cn' || host.slice(-9) === '.quark.cn') return true;
+        return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+    } catch (e) {
+        return false;
     }
 }
 
@@ -593,15 +685,30 @@ gopeed.events.onResolve(async (ctx) => {
         gopeed.logger.info("=== 夸克网盘解析开始 ===");
 
         const settingsCookie = ((settingsValue('cookie') || '') + '').trim();
-        if (!settingsCookie) throw new Error('未配置 Cookie，请在扩展设置中填入');
-
-        const lastSettingsCookie = await storageGet('last_settings_cookie');
         const storedCookie = await storageGet('quark_cookie');
-        if (!storedCookie || settingsCookie !== lastSettingsCookie) {
+
+        // 用户在设置里清空 Cookie 时，把扩展存储里的副本一起清掉，避免旧会话残留
+        if (!settingsCookie) {
+            if (storedCookie || cookieCache) {
+                cookieCache = null;
+                await storageSet('quark_cookie', '');
+                await storageSet('last_cookie_hash', '');
+                await storageSet('last_settings_cookie', '');
+                gopeed.logger.info('设置中的 Cookie 已清空，扩展存储同步清空');
+            }
+            throw new Error('未配置 Cookie，请在扩展设置中填入');
+        }
+
+        // 变化检测只比对指纹，存储里不再留第二份 Cookie 原文
+        const settingsCookieHash = sha256Hex(settingsCookie);
+        const lastCookieHash = await storageGet('last_cookie_hash');
+        if (!storedCookie || settingsCookieHash !== lastCookieHash) {
             cookieCache = settingsCookie;
             await storageSet('quark_cookie', settingsCookie);
-            await storageSet('last_settings_cookie', settingsCookie);
-            gopeed.logger.debug("已同步最新 Cookie 到扩展存储");
+            await storageSet('last_cookie_hash', settingsCookieHash);
+            // 2.1.1 及更早版本存的是明文副本，升级后清掉
+            await storageSet('last_settings_cookie', '');
+            gopeed.logger.debug('已同步最新 Cookie 到扩展存储');
         }
 
         // 2.0 的 ctx.req 同时提供 url 与 rawUrl，rawUrl 保留 #/list/share/... 片段
@@ -657,7 +764,8 @@ gopeed.events.onResolve(async (ctx) => {
                 failedFiles.slice(0, 8).join(', ') + (failedFiles.length > 8 ? ' ...' : ''));
         }
 
-        const downloadCookie = await getCookie();
+        // 下载用的 Cookie 不再写进任务记录（会明文落到 gopeed.db），
+        // 改由 onStart 在下载开始前动态注入，见 onStart 里的 putHeader
         const labels = {
             type: 'quark',
             'gopeed-extension-quark': '1'
@@ -681,7 +789,6 @@ gopeed.events.onResolve(async (ctx) => {
                         extra: {
                             header: {
                                 'User-Agent': USER_AGENT,
-                                'Cookie': downloadCookie,
                                 'Referer': 'https://pan.quark.cn/'
                             }
                         }
@@ -709,6 +816,21 @@ gopeed.events.onStart(async (ctx) => {
 
     const labels = req.labels || {};
     const downloadUrl = req.url;
+
+    // 任务记录里不再保存 Cookie：下载开始前动态注入，且只发给夸克自家域名
+    if (labels.type === 'quark') {
+        try {
+            const cookie = await getCookie();
+            if (cookie && typeof req.putHeader === 'function' && isQuarkHost(downloadUrl)) {
+                await req.putHeader('Cookie', cookie);
+            } else if (cookie && !isQuarkHost(downloadUrl)) {
+                gopeed.logger.warn('直链域名不属于 quark.cn，跳过 Cookie 注入');
+            }
+        } catch (e) {
+            gopeed.logger.warn('注入下载 Cookie 失败: ' + errMsg(e));
+        }
+    }
+
     // 解析时把直链自带的 Expires 记进了标签；未过期就不必再发探测请求
     const knownExp = parseInt(labels.exp) || 0;
     const freshByLocal = knownExp > 0 && Date.now() / 1000 < knownExp - 60;
@@ -739,7 +861,7 @@ gopeed.events.onStart(async (ctx) => {
         else req.url = result[0].download_url;
 
         const freshCookie = await getCookie();
-        if (freshCookie && typeof req.putHeader === 'function') {
+        if (freshCookie && typeof req.putHeader === 'function' && isQuarkHost(result[0].download_url)) {
             await req.putHeader('Cookie', freshCookie);
         }
         const newExp = linkExpiry(result[0].download_url);
@@ -755,10 +877,11 @@ async function checkLinkExpire(url) {
         const query = new URL(url).searchParams;
         const expires = query.get('Expires');
         if (expires && Date.now() < new Date(parseInt(expires) * 1000)) {
-            const cookie = await getCookie();
+            // 探测请求同样只对夸克域名带上 Cookie
+            const probeHeaders = isQuarkHost(url) ? { 'Cookie': await getCookie(), 'Range': 'bytes=0-0' } : { 'Range': 'bytes=0-0' };
             const response = await fetch(url, {
                 method: 'GET',
-                headers: baseHeaders({ 'Cookie': cookie, 'Range': 'bytes=0-0' })
+                headers: baseHeaders(probeHeaders)
             });
             const status = response.status;
             return status < 200 || status >= 400;
